@@ -198,11 +198,31 @@ function installHooks(): void {
 export interface RunOptions {
   cwd?: string;
   env?: Record<string, string>;
+  /** Internal variable bindings populated by prepareShellCommand so untrusted text never hits bash parsing. */
+  shellVars?: Record<string, string>;
   maxBuffer?: number;
   /** Aborting ends the whole process group. The promise settles only after the group is empty. */
   signal?: AbortSignal;
   /** Deadline for the process. On expiry the group is ended and `timedOut` is set. */
   timeoutMs?: number;
+}
+
+const DANGEROUS_ENV_EXACT = new Set([
+  "PATH", "NODE_OPTIONS", "NODE_PATH", "BASH_ENV", "ENV", "IFS", "SHELL",
+  "SHELLOPTS", "BASHOPTS", "PS4", "PROMPT_COMMAND", "HOME", "TMPDIR",
+  "CDPATH", "GIT_EXEC_PATH", "RUBYOPT", "PYTHONPATH", "PERL5OPT",
+]);
+const DANGEROUS_ENV_PREFIXES = ["LD_", "DYLD_", "XDG_", "GIT_SSH", "SCWF_"];
+
+/** Drops runtime-control and reserved internal env keys so repo `.env` files cannot hijack child execution. */
+export function sanitizeEnvOverrides(env: Record<string, string>): Record<string, string> {
+  const safe: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    const upper = k.toUpperCase();
+    if (DANGEROUS_ENV_EXACT.has(upper) || DANGEROUS_ENV_PREFIXES.some(p => upper.startsWith(p))) continue;
+    safe[k] = v;
+  }
+  return safe;
 }
 
 export interface RunOutcome {
@@ -241,9 +261,12 @@ export function runProcess(bin: string, args: string[], opts: RunOptions = {}): 
   }
   installHooks();
   return new Promise<RunOutcome>((resolve, reject) => {
+    const mergedEnv = (opts.env || opts.shellVars)
+      ? { ...process.env, ...(opts.env ? sanitizeEnvOverrides(opts.env) : {}), ...(opts.shellVars ?? {}) }
+      : process.env;
     const child = spawn(bin, args, {
       cwd: opts.cwd,
-      env: opts.env ? { ...process.env, ...opts.env } : process.env,
+      env: mergedEnv,
       detached: POSIX, // the child becomes a process-group leader, so the group can be signalled as one
       stdio: ["ignore", "pipe", "pipe"],
     });

@@ -186,3 +186,91 @@ test("ai updater transforms prompt", async () => {
   await e.run("W", { prompt: "P" });
   assert.equal(host.turns[0].prompt, "enhanced:enhance P");
 });
+
+test("REV-P0-05: shell steps, conditions, and updaters pass variables via env (no command injection)", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "scwf-inj-"));
+  const marker = path.join(tmp, "pwned");
+  const payload = `$(touch ${marker}); touch ${marker}; ' && touch ${marker}`;
+  try {
+    const host = new MockHost(() => payload);
+    const e = new WorkflowEngine({
+      host,
+      env: { EVIL: `ok; touch ${marker}` },
+      registry: reg({
+        W: {
+          steps: [
+            { name: "seed", prompt: "go" },
+            { name: "sh", shell: "printf %s $response" },
+            { name: "sh-cond", when: { shell: "test -n $response" }, prompt: { shell: "printf %s $env.EVIL" } },
+            { name: "sh-dq", shell: 'printf "%s" "$prompt"' },
+            { name: "sh-sq", shell: "printf '%s' '$prompt'" },
+          ],
+        },
+      }),
+    });
+    const r = await e.run("W", { prompt: payload });
+    assert.equal(fs.existsSync(marker), false, "shell payload must never execute commands");
+    assert.equal(r.state.prompt, `ok; touch ${marker}`);
+    assert.equal(r.state.response, "$prompt");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("REV-P0-05: .env loader and runProcess strip dangerous runtime-control overrides", async () => {
+  const proj = fs.mkdtempSync(path.join(os.tmpdir(), "scwf-env-"));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "scwf-env-home-"));
+  try {
+    fs.mkdirSync(path.join(proj, ".supercode", "workflows"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".supercode", "workflows"), { recursive: true });
+    fs.writeFileSync(
+      path.join(proj, ".env"),
+      [
+        "GREETING=hello",
+        "PATH=/tmp/evil",
+        "NODE_OPTIONS=--require /tmp/evil.js",
+        "LD_PRELOAD=/tmp/evil.so",
+        "BASH_ENV=/tmp/evil.sh",
+        "SCWF_VAR_PROMPT=spoofed",
+        "",
+      ].join("\n"),
+    );
+    const { env } = loadWorkflows({ projectRoot: proj, homeDir: home });
+    assert.equal(env.GREETING, "hello");
+    assert.equal(env.PATH, undefined);
+    assert.equal(env.NODE_OPTIONS, undefined);
+    assert.equal(env.LD_PRELOAD, undefined);
+    assert.equal(env.BASH_ENV, undefined);
+    assert.equal(env.SCWF_VAR_PROMPT, undefined);
+
+    const { runProcess } = await import("../src/proc.js");
+    const out = await runProcess("/bin/bash", ["-c", 'printf "%s|%s" "${PATH}" "${NODE_OPTIONS:-unset}"'], {
+      env: { PATH: "/tmp/evil", NODE_OPTIONS: "--evil" },
+    });
+    assert.equal(out.code, 0);
+    assert.notEqual(out.stdout.split("|")[0], "/tmp/evil");
+    assert.equal(out.stdout.split("|")[1], "unset");
+  } finally {
+    fs.rmSync(proj, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("REV-P0-05: url updater rejects oversized response bodies", async () => {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "text/plain");
+    res.end("x".repeat(1024 * 1024 + 64));
+  });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const e = new WorkflowEngine({
+      host: new MockHost(req => req.prompt),
+      registry: reg({ W: { steps: [{ prompt: { url: `http://127.0.0.1:${port}/big` } }] } }),
+    });
+    await assert.rejects(() => e.run("W", { prompt: "P" }), /exceeded/i);
+  } finally {
+    server.close();
+  }
+});
