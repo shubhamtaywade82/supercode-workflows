@@ -1,4 +1,4 @@
-import { evalCondition, execShell, interpolate, resolveUpdater, StepTimeoutError } from "./updaters.js";
+import { evalCondition, execShell, interpolate, prepareShellCommand, resolveUpdater, StepTimeoutError } from "./updaters.js";
 import { RtkError, type RtkAdapter } from "./rtk.js";
 import type { AiClient, ConfirmPreview, EngineEvent, HostAdapter, Registry, RunResult, Step, TurnRequest, TurnResult, WorkflowState } from "./types.js";
 
@@ -132,7 +132,8 @@ export class WorkflowEngine {
       && (step.prompt !== undefined || step.run === true || step.instantRun === true);
     if (step.rtk && !wantsShell) throw new Error(`step "${label}": rtk applies only to shell steps`);
     // Fixed before confirmation, so the preview shows the command that will actually run, including any rtk rewrite.
-    const command = wantsShell ? await this.shellCommand(interpolate(step.shell as string, s, this.env()), step, label) : undefined;
+    const prepared = wantsShell ? prepareShellCommand(step.shell as string, s, this.env()) : undefined;
+    const command = prepared ? await this.shellCommand(prepared.command, step, label) : undefined;
 
     if ((wantsTurn || wantsShell) && step.requireConfirm) {
       const preview: ConfirmPreview = {
@@ -146,7 +147,7 @@ export class WorkflowEngine {
     }
 
     if (command !== undefined) {
-      const r = await execShell(command, { env: this.env(), cwd: this.o.cwd, timeoutMs: t });
+      const r = await execShell(command, { env: this.env(), shellVars: prepared?.shellVars, cwd: this.o.cwd, timeoutMs: t });
       s.response = r.stdout.trimEnd();
       s.packed.push({ role: "tool", name: "shell", content: s.response });
       if (r.code !== 0 && !step.continueOnError) throw new Error(`shell step "${label}" exited ${r.code}: ${r.stderr.trim()}`);

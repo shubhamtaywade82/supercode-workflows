@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { sanitizeEnvOverrides } from "./proc.js";
 import type { Registry, Workflow } from "./types.js";
 
 export interface LoadResult { registry: Registry; env: Record<string, string>; sources: string[] }
@@ -28,7 +29,7 @@ export function parseDotenv(file: string): Record<string, string> {
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
     env[m[1]] = v;
   }
-  return env;
+  return sanitizeEnvOverrides(env);
 }
 
 /** Precedence (later wins): global actions, global workflows, project actions, project workflows. */
